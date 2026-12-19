@@ -1,0 +1,7 @@
+data/
+output/cache/
+.DS_Store
+*.aux
+*.log
+*.out
+exports/
