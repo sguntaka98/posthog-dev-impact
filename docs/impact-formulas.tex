@@ -1,0 +1,175 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage{dsfont}
+\usepackage{amsmath,amssymb,booktabs,tabularx,array,xcolor,enumitem}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\newcommand{\1}{\mathds{1}}
+\newcommand{\Pset}{\mathcal{P}}
+\newcommand{\Fset}{\mathcal{F}}
+\newcommand{\vol}[1]{\par\textcolor{gray!70!black}{\small\textbf{Measured volume:} #1}}
+\newcommand{\rel}[1]{\par\textcolor{gray!70!black}{\small\textbf{Reliability:} #1}}
+
+\title{\vspace{-1.2cm}PostHog developer impact: scoring formulas}
+\author{}
+\date{Data window: 2026-09-18 to 2026-12-09 03:39 UTC\\ Only metrics with both high reliability and high volume}
+
+\begin{document}
+\maketitle
+\vspace{-1.2cm}
+
+\section*{Notation and attribution}
+\begin{itemize}
+  \item $\Pset$: PRs merged in the window, with bots and automation removed (rule 3). Master is squash-merged, so each $p\in\Pset$ is exactly one master commit.
+  \item $a(p)$: the contributor credited for $p$. This is the author login whenever the PR was opened from a human account, \emph{including} PRs that declare \texttt{Autonomy: Fully autonomous} (rule 1). For \texttt{posthog}-bot PRs, it is the human named in a non-AI \texttt{Co-authored-by} trailer, else the first assignee. A bot PR labelled \texttt{self-driving} and declared fully autonomous is credited to the agent dev \texttt{agent:posthog-self-driving} (rule 2).
+  \item $\Pset_d=\{p\in\Pset : a(p)=d\}$. Here $t_p$ is the merge time, $T$ the data cutoff, and $H=30$ days the observation horizon.
+  \item $\Fset\subset\Pset$: fix PRs, meaning the conventional-commit title type is \texttt{fix} or \texttt{revert}.
+  \item $L(q)$: non-trivial lines in the parent of $q$'s commit that $q$ touches. Trivial lines (blank, comment, import, bracket-only) are dropped. So are files that are tests, snapshots (including \texttt{snapshots.yml}), generated code, docs, lockfiles, migrations, or configuration and manifest files (JSON, TOML, YAML, dot-directories), which everyone touches for mechanical reasons.
+  \begin{itemize}
+    \item For fixes, $L(q)$ is the lines $q$ removed or rewrote.
+    \item For other PRs, it is the lines $q$ rewrote plus the two anchor lines around each pure insertion. Pure deletions are ignored.
+  \end{itemize}
+  \item $\operatorname{orig}(\ell)$: the PR that last changed line $\ell$, from \texttt{git blame -w}. Then $n(q,p)=\big|\{\ell\in L(q):\operatorname{orig}(\ell)=p\}\big|$.
+  \item $\operatorname{imp}(q,p)=1$ if $q$ adds an import (Python, or TS with tsconfig aliases) that resolves to a non-test file $p$ created.
+  \item $\operatorname{rev}(f,p)=1$ if $f$ is a revert of $p$.
+  \item Exposure, which corrects for late PRs having less time to be built on or fixed: $\;e_p=\max\!\big(\tfrac13,\ \min(1,\tfrac{T-t_p}{H})\big)$.
+\end{itemize}
+
+\section*{Q1. Did other devs build on your code? \hfill $+40\%$}
+A later non-fix PR $q$ by a different contributor builds on $p$ if, within $H$, it rewrites or extends at least $m$ of $p$'s lines, or imports a file $p$ created:
+\[
+\ell(q,p)=\1\!\Big[q\notin\Fset,\ a(q)\neq a(p),\ 0<t_q-t_p\le H,\ \big(n(q,p)\ge m\ \lor\ \operatorname{imp}(q,p)\big)\Big]
+\]
+Each downstream PR splits one unit of credit across every origin it builds on. This stops a sweeping refactor from crediting everyone:
+\[
+O(q)=\{p:\ell(q,p)=1\},\qquad w(q,p)=\frac{\ell(q,p)}{|O(q)|}
+\]
+Each other dev counts at most once per origin PR, which measures how many people built on it, not how many follow-ups one person made:
+\[
+B(p)=\sum_{d'\neq a(p)}\min\!\Big(1,\sum_{q:\,a(q)=d'}w(q,p)\Big),\qquad
+\boxed{S_1(d)=\sum_{p\in\Pset_d}\frac{B(p)}{e_p}}
+\]
+\vol{in a 200-PR sample, 22\% of non-fix PRs rewrite or extend $\ge 3$ lines of another dev's code from the prior 30 days (about 2{,}800 of 12{,}826). Separately, there are 2{,}923 cross-dev imports of newly created files, covering 986 origin PRs by 98 devs.}
+\rel{high. Blame and import resolution are deterministic.}
+
+\section*{Q2. Did your change fix another dev's bad change? \hfill $+10\%$}
+\[
+\phi(f,p)=\1\!\Big[0<t_f-t_p\le H\ \land\ \big(n(f,p)\ge m\ \lor\ \operatorname{rev}(f,p)\big)\Big]
+\]
+\[
+\boxed{S_2(d)=\sum_{f\in\Fset\cap\Pset_d}\1\!\Big[\exists\,p:\ a(p)\neq d,\ \phi(f,p)=1\Big]}
+\]
+Each fix counts once, however many origins it touched. Self-fixes earn nothing.
+\vol{16\% of sampled fix PRs rewrite $\ge 3$ lines of another dev's code from the prior 30 days (about 1{,}200 of 7{,}605), plus 9 traceable reverts.}
+\rel{\textbf{medium-high, the one exception.} In a spot-check of 12 links, about 9 were genuine. The clear misses came from snapshot-hash files, which are now excluded. No high-reliability metric has volume here: strict ``caused by \#N'' text yields only 14 cross-author links, and the 526 looser references are mostly context, not causes.}
+
+\section*{Q3. Have your reviews pushed the author to make changes? \hfill $+20\%$}
+$\mathcal{C}_r$ is the set of root inline review comments (not replies) by human reviewer $r$ on PRs $q$ with $r\notin\{a(q),\operatorname{author}(q)\}$. $K(q)$ is $q$'s branch commits.
+\[
+\Delta(c)=\1\big[\operatorname{thread}(c).\texttt{isOutdated}\big]\cdot
+\1\!\Big[\exists\,k\in K(q):\ t_k>t_c,\ k\text{ not a merge},\ \operatorname{author}(k)\notin\{r\}\cup\text{automation}\Big]
+\]
+\[
+\boxed{S_3(r)=\sum_{c\in\mathcal{C}_r}\Delta(c)}
+\]
+A commit by the author's own agent counts as the author responding (rule 1). Bot reviewers are excluded (rule 3). Humans who run review agents from their own accounts are credited, but only for comments that led to changes.
+\vol{3{,}750 comments led to changes, from 96 reviewers across 1{,}251 PRs.}
+\rel{high. Threads match comments 100\%, and \texttt{isOutdated} is computed by GitHub.}
+
+\section*{Q4. Have your PRs closed issues? \hfill $+10\%$}
+$I^*(p)$ is the set of issues closed by $p$, taken from GitHub's closing links (recorded on both the PR and the issue) and from ``fixes \#N'' in the PR body. It excludes issues labelled \texttt{self-driving} (auto-filed agent work orders), bot-opened issues, and issues opened by $a(p)$. $\operatorname{ext}(i)=1$ if the reporter never authored a PR in the dataset.
+\[
+\boxed{S_4(d)=\sum_{p\in\Pset_d}\ \sum_{i\in I^*(p)}\big(1+\alpha\,\operatorname{ext}(i)\big)}
+\]
+\vol{158 issues closed by 48 devs, 58 of them reported by people who never opened a PR. This is the \textbf{low-volume} component: most devs score 0. It is still the only high-reliability signal for Q4.}
+\rel{high. These are explicit GitHub links.}
+
+\section*{Q5. How central are the changes you made? \hfill $+20\%$}
+Let $s_0$ be the last master commit before the window, $\mathcal{H}$ the 6 months of master history before $s_0$, and $\operatorname{pct}(\cdot)$ the percentile rank over all files at $s_0$.
+\begin{align*}
+r_{\text{imp}}(f)&=\operatorname{pct}\big(\text{PageRank of }f\text{ in the import graph at }s_0\big)\quad\text{(Python, TS, TSX)}\\
+r_{\text{co}}(f)&=\operatorname{pct}\big(\text{PageRank of }f\text{ in the co-change graph}\big),\quad
+w_{fg}=\textstyle\sum_{k\in\mathcal{H}:\ f,g\in F_k,\ |F_k|\le 50}\frac{1}{|F_k|-1}\\
+r_{\text{auth}}(f)&=\operatorname{pct}\big(\#\text{ distinct contributors who changed }f\text{ in }\mathcal{H}\big)
+\end{align*}
+$c(f)$ is the mean of the ranks available for $f$, with $c(f)=0$ for files absent at $s_0$. $F^*(p)$ is $p$'s files after the same exclusions as $L(q)$; excluded files are also left out of the graphs and percentiles. Taking the most central file means size plays no part (rule 4), and $\gamma>1$ weights central changes over volume:
+\[
+C(p)=\max_{f\in F^*(p)}c(f),\qquad \boxed{S_5(d)=\sum_{p\in\Pset_d}C(p)^{\gamma}}
+\]
+\vol{every attributed PR (20{,}431). The import graph covers about 63K Python and TS files. Co-change history has 50{,}345 commits since Jan 2026.}
+\rel{high. These are structural facts from git.}
+
+\section*{Negative. Has your code broken something? \hfill $-20\%$}
+This mirrors Q2 from the origin's side. A revert charges the full unit. Otherwise a fix splits one unit across all the origins it touched, and self-fixes charge $\lambda_{\text{self}}$:
+\[
+O_F(f)=\{p:\phi(f,p)=1\},\qquad
+v(f,p)=\begin{cases}1 & \operatorname{rev}(f,p)=1\\[2pt] 1/|O_F(f)| & \text{otherwise}\end{cases},\qquad
+\lambda(f,p)=\begin{cases}1 & a(f)\neq a(p)\\ \lambda_{\text{self}} & a(f)=a(p)\end{cases}
+\]
+\[
+\boxed{S_{-}(d)=\sum_{p\in\Pset_d}\frac{1}{e_p}\sum_{f\in\Fset}\lambda(f,p)\,\phi(f,p)\,v(f,p)}
+\]
+\vol{the same roughly 1{,}200 cross-author fix links as Q2, plus self-fix links and 9 reverts.}
+\rel{medium-high, the same exception as Q2. Deploy failures and master CI are excluded as low reliability.}
+
+\section*{Aggregation (your scoring rule; totals in \texttt{engineer\_scores\_totals.csv})}
+Every component is totalled per person, log-scaled, then standardized over the eligible set $\mathcal{D}$:
+\[
+Z_k(d)=\frac{\ln\!\big(1+S_k(d)\big)-\mu_k}{\sigma_k},\qquad
+\mu_k,\sigma_k=\text{mean and s.d. of }\ln(1+S_k)\text{ over }\mathcal{D}
+\]
+\[
+\boxed{\text{Impact}(d)=0.40\,Z_1+0.10\,Z_2+0.20\,Z_3+0.10\,Z_4+0.20\,Z_5-0.20\,Z_{-}}
+\]
+$\mathcal{D}$ is every human or agent contributor with at least 5 merged PRs in the window or at least 10 root review comments.
+
+
+\section*{Variant: per-PR rates}
+The totals above track PR volume closely: the impact score correlates 0.88 with $\ln(\text{merged PRs})$. The rate variant divides each PR-based component by the engineer's merged PRs $n_d$. It then shrinks the result toward the pooled rate $\mu_k$, so an engineer with only a few PRs isn't ranked on noise:
+\[
+R_k(d)=\frac{S_k(d)+\kappa\,\mu_k}{n_d+\kappa},\qquad
+\mu_k=\frac{\sum_{d\in\mathcal{D}_R}S_k(d)}{\sum_{d\in\mathcal{D}_R}n_d},\qquad k\in\{1,2,4,5,-\},\quad \kappa=10\text{ PRs}
+\]
+$R_3=S_3$: reviewing isn't tied to your own PRs, and it already correlates only weakly with volume (0.43). $\mathcal{D}_R$ is the engineers with at least 5 merged PRs. Aggregation is unchanged: $\ln(1+R_k)$, standardized over $\mathcal{D}_R$, with the same weights.
+In this variant the impact score's correlation with $\ln(\text{merged PRs})$ drops to 0.17.
+
+\section*{Headline ranking: blend of totals and rates}
+The blend gives ``how much impact'' (totals) and ``how much impact per PR'' (rates) equal weight. It does this by averaging the two standardized scores for each component, both computed over $\mathcal{D}_R$:
+\[
+Z^{\text{blend}}_k(d)=\tfrac12\,Z^{\text{total}}_k(d)+\tfrac12\,Z^{\text{rate}}_k(d),\qquad
+\boxed{\text{Impact}^{\text{blend}}(d)=\textstyle\sum_k w_k\,Z^{\text{blend}}_k(d)}
+\]
+with the same weights $w_k$ as above. The averaging has to happen on z-scores, not raw values. The PR count varies far more across people than any per-PR rate does, so a raw-value blend such as $R_k\sqrt{n_d}$ stays volume-led (correlation 0.80 with $\ln n_d$).
+\par\textcolor{gray!70!black}{\small\textbf{Measured:} correlation with $\ln(\text{merged PRs})$ is 0.88 for totals, 0.65 for the blend and 0.17 for rates. Rank correlation of the blend is 0.90 with totals and 0.83 with rates.}
+
+\section*{Parameters}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Symbol & Default & Meaning\\
+\midrule
+$H$ & 30 days & horizon for build-on, fix and break links\\
+$m$ & 3 & minimum non-trivial lines for a blame link\\
+$e_p$ floor & $1/3$ & caps the late-PR exposure boost at $3\times$\\
+$\alpha$ & 1 & extra weight for issues from reporters who never opened a PR ($\alpha=0$ gives a plain count)\\
+$\gamma$ & 2 & how strongly Q5 favours central over peripheral changes\\
+$\lambda_{\text{self}}$ & 0.5 & penalty weight when you fix your own code\\
+$\kappa$ & 10 PRs & shrinkage strength for the per-PR rate variant\\
+\bottomrule
+\end{tabular}
+
+\section*{Metrics left out, and why}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm}X@{}}
+\toprule
+Metric & Reason\\
+\midrule
+Symbol reuse (Q1) & medium reliability, because of name collisions\\
+Explicit ``builds on \#N'' references, survival (Q1) & a mention is not a dependency; survival is biased toward recent PRs\\
+Strict ``caused by \#N'' text (Q2, $-$) & high precision but only 14 cross-author links\\
+Accepted suggestions, changes-requested cycles (Q3) & high reliability but low volume (319 and 544); mostly already inside $\Delta(c)$\\
+Critical-path priors (Q5) & subjective\\
+Deploy failures, master CI rollup ($-$) & low reliability: infrastructure noise, batching, flaky tests\\
+\bottomrule
+\end{tabularx}
+\end{document}
